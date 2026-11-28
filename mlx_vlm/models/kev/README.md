@@ -37,3 +37,11 @@ by `false` and `true`. Choice and score answers include `probabilities`;
 `metadata.confidence` is the release's confidence statistic, and a score's
 `value` is its expected level index. As in the release, a state is limited to
 65,536 tokens and a state plus one question to 8,192 more. Kev reads text only.
+
+## License
+
+Kev's code and weights are released under the Apache License 2.0
+([jaredpalmer/kev](https://github.com/jaredpalmer/kev),
+[jaredpalmer/kev-27b](https://huggingface.co/jaredpalmer/kev-27b)). The prompt,
+the pointer readout and the answer statistics in `kev.py` follow the release's
+`kev/api.py` and `kev/model.py`.

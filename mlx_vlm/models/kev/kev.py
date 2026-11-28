@@ -2,7 +2,7 @@
 
 The prompt, the pointer readout and the answer statistics follow the release's
 code (kev/api.py and kev/model.py of https://github.com/jaredpalmer/kev,
-Apache-2.0; see LICENSE in this directory).
+Apache-2.0; see README.md in this directory).
 """
 
 import math
