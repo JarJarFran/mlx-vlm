@@ -91,6 +91,7 @@ from mlx_vlm.tests.test_models import (
     DATA,
     build_config,
     make_ernie55_model,
+    make_inkling2_model,
     model_case,
     tiny_language_model,
 )
@@ -1557,6 +1558,15 @@ class TestVisionFeatureCache:
         assert square != wide
         assert square == processed_image_key(mx.zeros((16, 3)), mx.array([[1, 4, 4]]))
 
+    def test_processed_key_separates_granite_docling_routes(self):
+        pixels = mx.zeros((1, 2, 3, 8, 8))
+        coarse = processed_image_key(pixels)
+        fine = processed_image_key(pixels, tile_fine_mask=mx.array([True]))
+        assert coarse != fine
+        assert fine == processed_image_key(
+            mx.zeros((1, 2, 3, 8, 8)), tile_fine_mask=mx.array([True]), max_tokens=8
+        )
+
     def test_processed_key_handles_ragged_image_batches(self):
         images = [mx.zeros((4, 3)), mx.ones((16, 3))]
         key = processed_image_key(images)
@@ -1853,6 +1863,38 @@ def test_hashes_and_dependencies():
     assert P.model_key_dependencies(None, None) == ()
 
 
+@pytest.mark.parametrize("sequence", [list, tuple])
+def test_ragged_image_payloads_scope_exact_cache(prefix_manager, sequence):
+    def image_cache_key(value):
+        slices = (
+            np.zeros((3, 2, 8), dtype=np.float32),
+            np.full((3, 2, 4), value, dtype=np.float32),
+        )
+        pixels = sequence((sequence(slices),))
+        return P.semantic_extra_hash(
+            image_hash=P.hash_image_payload(pixel_values=pixels)
+        )
+
+    manager = prefix_manager(budget=1 << 20)
+    prefix = list(range(32))
+    tokens = prefix + [32]
+    keys = [image_cache_key(value) for value in (0, 1)]
+    assert keys[0] != keys[1]
+
+    for value, key in enumerate(keys):
+        assert manager.lookup_exact_cache(tokens, extra_hash=key) == (None, 0)
+        assert manager.store_exact_cache(
+            prefix, [allocated(len(prefix), value)], extra_hash=key
+        )
+
+    for value in (0, 1):
+        restored, count = manager.lookup_exact_cache(
+            tokens, extra_hash=image_cache_key(value)
+        )
+        assert count == len(prefix)
+        assert restored[0].keys[0, 0, 0, 0].item() == value
+
+
 def test_blocks_and_statistics(managers):
     manager = managers(blocks=16)
     tokens = list(range(53))
@@ -1896,7 +1938,9 @@ def test_layer_major_threshold(managers, monkeypatch):
 
 def test_disk_block_lifecycle(managers, monkeypatch):
     monkeypatch.setenv("APC_DISK_SHARD_MAX_BLOCKS", "1")
-    manager = managers("disk", blocks=1)
+    # Disk restores check both free RAM and the manager's memory headroom.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    manager = managers("disk", blocks=1, budget=1 << 20)
     first, second = list(range(48)), list(range(100, 148))
     manager.release(store_blocks(manager, first))
     manager.disk.flush()
@@ -1908,7 +1952,7 @@ def test_disk_block_lifecycle(managers, monkeypatch):
     size = manager.disk.disk_bytes
     assert size > 0 and manager.disk.dir.exists()
     manager.close()
-    reader = managers("disk")
+    reader = managers("disk", budget=1 << 20)
     warm, count = reader.lookup_prefix_disk_cache(second)
     assert count == 48 and all(c.offset == 48 for c in warm)
     assert reader.stats_snapshot()["pool_used"] == 0
@@ -1919,8 +1963,10 @@ def test_disk_block_lifecycle(managers, monkeypatch):
 
 
 @parametrize("evicted", [1, 2])
-def test_disk_prefix_with_evicted_leading_blocks(managers, evicted):
-    manager = managers("disk", blocks=3)
+def test_disk_prefix_with_evicted_leading_blocks(managers, evicted, monkeypatch):
+    # Keep prefix restoration independent of the runner's available memory.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    manager = managers("disk", blocks=3, budget=1 << 20)
     tokens = list(range(48))
     source = [filled(C.KVCache(), 48, heads=1, dim=4)]
     stored = manager.store_kv_blocks(
@@ -2924,6 +2970,58 @@ def test_single_row_checkpoint(managers):
     batch._store_apc_exact_checkpoints()
     assert batch._apc_meta[0]["checkpoint_done"] is True
     assert batch._apc_manager.stats.exact_stores == 1
+
+
+@pytest.mark.parametrize("right_pad_per_row", [None, [0]], ids=["left", "right"])
+def test_prefill_releases_unused_logits_before_checkpoint(
+    managers, monkeypatch, right_pad_per_row
+):
+    cache = C.ArraysCache(1)
+    cache[0] = mx.arange(128, dtype=mx.float32).reshape(1, 1, -1)
+    mx.eval(cache.state)
+    state_bytes = cache[0].nbytes
+    manager = managers(budget=4 * state_bytes)
+    manager.exact_cache_guard_tokens = 32
+    live_logits = weakref.WeakValueDictionary()
+
+    class RecurrentModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = NS(embed_tokens=lambda ids: mx.zeros((*ids.shape, 1)))
+
+        def make_cache(self):
+            return [cache]
+
+        def __call__(self, inputs, cache, **kwargs):
+            previous = cache[0][0]
+            cache[0][0] = -previous
+            mx.eval(cache[0].state)
+            logits = mx.sin(previous)
+            live_logits["step"] = logits
+            return LanguageModelOutput(logits=logits)
+
+    model = RecurrentModel()
+    tokens = list(range(64))
+    batch = prompt_batch(
+        model,
+        manager,
+        [tokens],
+        [0],
+        [cache],
+        step=32,
+        right_pad_per_row=right_pad_per_row,
+    )
+    # The checkpoint and its reserve need two states' worth of headroom.
+    # Charge one state for the previous buffer while the lazy logits retain it.
+    with monkeypatch.context() as admission:
+        admission.setattr(
+            manager, "_memory_headroom", lambda: state_bytes * (1 if live_logits else 2)
+        )
+        assert batch.prompt_step() == 32
+    assert manager.stats.exact_stores == 1
+    restored, count = manager.lookup_exact_cache(tokens)
+    assert count == 32
+    assert mx.all(restored[0][0] == -mx.arange(128).reshape(1, 1, -1)).item()
 
 
 def test_generation_stream_spill(managers, monkeypatch):
@@ -4561,13 +4659,9 @@ def test_deepseek_v41_batch_cache_restores_all_state(abort):
     )
 
 
-def test_inkling2_padded_batch_decode_and_extract():
-    from mlx_vlm.generate.ar import _make_cache
-    from mlx_vlm.models.inkling2 import Model, ModelConfig
-
-    mx.random.seed(23)
-    model = Model(ModelConfig.from_dict(model_case("inkling2")["config"]))
-    model.eval()
+@parametrize("family", ["small", "mini"])
+def test_inkling2_padded_batch_decode_and_extract(family):
+    model = make_inkling2_model(family)
     # Nonzero relative profiles expose ordering errors when a ring wraps.
     for layer in model.layers:
         layer.self_attn.rel_proj = mx.random.normal(layer.self_attn.rel_proj.shape)
@@ -4607,6 +4701,89 @@ def test_inkling2_padded_batch_decode_and_extract():
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+@parametrize("prefix_len", [3, 4, 5, 11])
+@parametrize("keep", [0, 2, 5])
+def test_inkling2_sink_cache_window_rollback(prefix_len, keep):
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    cache = C.AttentionSinkKVCache(max_size=4)
+    cache.step = 4  # exercise physical compaction as well as the logical window
+    prefix = mx.arange(1, prefix_len + 1).reshape(1, 1, -1, 1)
+    draft = mx.arange(51, 56).reshape(1, 1, -1, 1)
+    for i in range(prefix_len):
+        row = prefix[:, :, i : i + 1]
+        cache.update_and_fetch(row, -row)
+    transaction = start_speculative_cache([cache], 5)
+    keys, _ = cache.update_and_fetch(draft, -draft)
+    expected = mx.concatenate([prefix[:, :, -3:], draft], axis=2)
+    np.testing.assert_array_equal(keys, expected)
+    if keep:
+        transaction.commit([keep])
+    else:
+        transaction.abort()
+    history = mx.concatenate([prefix, draft[:, :, :keep]], axis=2)
+    assert cache.offset == prefix_len + keep
+    for actual, sign in zip(cache.state, (1, -1)):
+        np.testing.assert_array_equal(actual, sign * history[:, :, -4:])
+    next_key = mx.array([[[[91]]]])
+    keys, _ = cache.update_and_fetch(next_key, -next_key)
+    expected = mx.concatenate(
+        [history[:, :, -3:], next_key, mx.zeros_like(next_key)], axis=2
+    )
+    for actual, sign in zip(cache.with_sink(keys.shape[2]), (1, -1)):
+        np.testing.assert_array_equal(actual, sign * expected)
+
+
+@parametrize("tier", ["memory", "disk"])
+def test_inkling2_mini_prefix_restore_and_padded_verify(
+    tier, prefix_manager, monkeypatch
+):
+    monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
+    lm = make_inkling2_model("mini").language_model
+    long_prefix, short_prefix = list(range(1, 12)), [13, 14]
+    original = lm.make_cache()
+    assert all(isinstance(layer[0], C.AttentionSinkKVCache) for layer in original)
+    for i in range(0, len(long_prefix), 3):
+        mx.eval(lm(mx.array([long_prefix[i : i + 3]]), cache=original).logits)
+    if tier == "disk":
+        restored, _ = disk_roundtrip(prefix_manager, long_prefix, original, block=1)
+    else:
+        manager = prefix_manager(block=1)
+        assert manager.store_exact_cache(long_prefix, original)
+        restored, count = manager.lookup_exact_cache(long_prefix + [15])
+        assert count == len(long_prefix)
+    assert all(isinstance(layer[0], C.AttentionSinkKVCache) for layer in restored)
+    actual = lm(mx.array([[15]]), cache=restored).logits
+    expected = lm(mx.array([long_prefix + [15]])).logits[:, -1:]
+    np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
+
+    # Padded batch rows and pre-existing disk snapshots can supply legacy
+    # cache types. Merge one such short row with the restored, wrapped row.
+    legacy = [
+        CacheList(
+            RotatingKVCache(kv.max_size) if kv.max_size else KVCache(), ArraysCache(4)
+        )
+        for kv, _ in (layer.caches for layer in original)
+    ]
+    mx.eval(lm(mx.array([short_prefix]), cache=legacy).logits)
+    merged, count = warm_exact(
+        [legacy, restored], [len(short_prefix), len(long_prefix) + 1]
+    )
+    assert count == len(long_prefix) + 1
+    drafts = [[18, 19, 20], [21, 22, 23]]
+    verify = lm(mx.array(drafts), cache=merged, speculative_verify=True)
+    mx.eval(verify.logits)
+    verify.gdn_states.commit([1, 2])
+    actual = lm(mx.array([[24], [25]]), cache=merged).logits
+    for row, tokens in enumerate(
+        (short_prefix + [18, 24], long_prefix + [15, 21, 22, 25])
+    ):
+        expected = lm(mx.array([tokens])).logits[:, -1:]
+        np.testing.assert_allclose(
+            actual[row : row + 1], expected, atol=2e-5, rtol=2e-5
+        )
 
 
 def test_ernie55_chunked_decode_compression_and_sparse_attention():
