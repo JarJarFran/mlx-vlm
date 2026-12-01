@@ -1,20 +1,14 @@
 # Kev decisions on MLX
 
 [Kev-27B](https://huggingface.co/jaredpalmer/kev-27b) is a full fine-tune of
-Qwen3.8-27B with a pointer head. Convert the original release directly:
-
-```shell
-python -m mlx_vlm.convert --hf-path jaredpalmer/kev-27b \
-    --mlx-path kev-27b-MLX-8bit -q --q-bits 8
-```
-
-Reading the release's `head.pt` needs PyTorch; converted checkpoints do not.
-The 8-bit conversion peaks at 31 GB with an 8k-token state.
+Qwen3.8-27B with a pointer head. An 8-bit conversion is on the Hub as
+[mlx-community/kev-27b-8bit](https://huggingface.co/mlx-community/kev-27b-8bit).
+It peaks at 31 GB with an 8k-token state.
 
 ```python
 from mlx_vlm import load, predict
 
-model, processor = load("kev-27b-MLX-8bit")
+model, processor = load("mlx-community/kev-27b-8bit")
 result = predict(model, processor, "I was charged twice for order 1182.", {
     "team": {
         "type": "choice",
@@ -37,6 +31,14 @@ by `false` and `true`. Choice and score answers include `probabilities`;
 `metadata.confidence` is the release's confidence statistic, and a score's
 `value` is its expected level index. As in the release, a state is limited to
 65,536 tokens and a state plus one question to 8,192 more. Kev reads text only.
+
+For other bit widths, convert the original release directly. Reading its
+`head.pt` needs PyTorch; converted checkpoints do not.
+
+```shell
+python -m mlx_vlm.convert --hf-path jaredpalmer/kev-27b \
+    --mlx-path kev-27b-MLX-4bit -q --q-bits 4
+```
 
 ## License
 
